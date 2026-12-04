@@ -3,10 +3,12 @@
 import numpy as np
 import pandas as pd
 
-# Região onde as coordenadas são consideradas válidas (Brasil com pequena margem).
-# Se a operação rodar fora do Brasil, amplie estes limites.
-LAT_MIN, LAT_MAX = -34.5, 5.5
-LON_MIN, LON_MAX = -74.5, -28.5
+# Região usada SÓ para corrigir coordenadas gravadas sem o ponto decimal
+# (ex.: -23550520): define por quanto dividir. Coordenadas que já são válidas
+# (latitude entre -90 e 90, longitude entre -180 e 180) nunca são alteradas.
+# Padrão: América Latina (México até a Patagônia, incluindo Fernando de Noronha).
+LAT_MIN, LAT_MAX = -56.0, 33.0
+LON_MIN, LON_MAX = -118.0, -28.5
 
 # Atrasos negativos menores que isto (em segundos) são tratados como diferença de
 # relógio e viram 0; maiores que isto vão para a categoria "Inconsistente".
@@ -44,23 +46,31 @@ def _corrigir_escala(valores: pd.Series, minimo: float, maximo: float) -> tuple[
 
 
 def corrigir_coordenadas(df: pd.DataFrame) -> pd.DataFrame:
-    """Corrige a escala das coordenadas.
+    """Corrige coordenadas gravadas sem o ponto decimal.
 
-    A longitude no Brasil sempre tem dois dígitos antes da vírgula (28 a 74), então
-    a escala dela não é ambígua. Já a latitude é: -3123456 pode ser -3,12 (Manaus) ou
-    -31,2. Por isso a latitude usa primeiro o mesmo fator da longitude da mesma linha
-    (os equipamentos gravam as duas com a mesma precisão) e só cai na busca
-    independente quando esse fator não serve.
+    - Valor já válido (latitude de -90 a 90, longitude de -180 a 180): fica como está.
+    - Valor fora disso (ex.: -46633308): é dividido por 10, 100, 1000... até cair na
+      região de LAT_/LON_MIN/MAX. Na região padrão a longitude tem sempre 2 ou 3
+      dígitos antes da vírgula, então o fator dela não é ambíguo; a latitude da mesma
+      linha usa o mesmo fator (-3123456 vira -3,12 e não -31,2).
+    - Zero, texto inválido ou valor que não cabe na região: vira vazio (fica fora do mapa).
     """
     df = df.copy()
-    lat_bruta = _para_numero(df["Latitude"])
-    lon, exp_lon = _corrigir_escala(_para_numero(df["Longitude"]), LON_MIN, LON_MAX)
-    lat_mesmo_fator = lat_bruta / np.power(10.0, exp_lon)
-    lat_independente, _ = _corrigir_escala(lat_bruta, LAT_MIN, LAT_MAX)
-    usa_mesmo_fator = lat_mesmo_fator.between(LAT_MIN, LAT_MAX) & (lat_bruta != 0)
-    df["Latitude"] = lat_mesmo_fator.where(usa_mesmo_fator, lat_independente)
-    df["Longitude"] = lon
-    sem_par = df["Latitude"].isna() | df["Longitude"].isna()
+    lat = _para_numero(df["Latitude"])
+    lon = _para_numero(df["Longitude"])
+    lat_ok = lat.between(-90, 90)
+    lon_ok = lon.between(-180, 180)
+
+    lon_corrigida, exp_lon = _corrigir_escala(lon, LON_MIN, LON_MAX)
+    lat_mesmo_fator = lat / np.power(10.0, exp_lon)
+    lat_independente, _ = _corrigir_escala(lat, LAT_MIN, LAT_MAX)
+    usa_mesmo_fator = ~lon_ok & lat_mesmo_fator.between(LAT_MIN, LAT_MAX)
+    lat_corrigida = lat_mesmo_fator.where(usa_mesmo_fator, lat_independente)
+
+    df["Latitude"] = lat.where(lat_ok, lat_corrigida)
+    df["Longitude"] = lon.where(lon_ok, lon_corrigida)
+    sem_par = (df["Latitude"].isna() | df["Longitude"].isna()
+               | (df["Latitude"] == 0) | (df["Longitude"] == 0))
     df.loc[sem_par, ["Latitude", "Longitude"]] = np.nan
     return df
 

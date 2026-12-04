@@ -1,6 +1,7 @@
 """Leitura das planilhas dos fornecedores e padronização para um formato único."""
 
 import io
+import re
 
 import numpy as np
 import pandas as pd
@@ -60,14 +61,66 @@ NOMES_LOCALIZACAO = {"localização", "localizacao", "location", "posição", "p
                      "position", "coordenadas", "coordinates", "gps"}
 
 
+# Algumas exportações (ex.: Pargus) já vêm com os acentos perdidos: no lugar da letra
+# fica o caractere "�" ("Sonol��ncia", "Opera��"). Textos assim são comparados com
+# esta lista e, se só um termo servir, são trocados por ele. Inclua novos termos aqui.
+TERMOS_CONHECIDOS = [
+    "Operação", "Hora de completação de evidências",
+    "Sonolência", "Condução perigosa", "Direção perigosa", "Distração", "Colisão",
+    "Colisão frontal", "Câmera obstruída", "Câmera coberta", "Ausência de motorista",
+    "Atenção", "Mídia", "Sem mídia", "Saída de faixa", "Aceleração brusca",
+    "Detecção", "Obstrução", "Localização", "Posição", "Evidência", "Evidências",
+]
+_CARACTERE_PERDIDO = "\ufffd"
+
+
+def reparar_texto(texto: str) -> str:
+    """Troca um texto com acentos perdidos ("Sonol��nci") pelo termo conhecido
+    ("Sonolência"). Aceita texto cortado no fim, que é comum nessas exportações."""
+    if not isinstance(texto, str) or _CARACTERE_PERDIDO not in texto:
+        return texto
+    limpo = texto.strip()
+    partes = re.split(f"({_CARACTERE_PERDIDO}+)", limpo)
+    padrao = "".join(
+        f".{{1,{len(p)}}}" if p.startswith(_CARACTERE_PERDIDO) else re.escape(p) for p in partes
+    )
+    if len(re.sub(f"{_CARACTERE_PERDIDO}", "", limpo)) < 3:
+        return texto
+    candidatos = [t for t in TERMOS_CONHECIDOS if re.match(padrao, t, flags=re.IGNORECASE)]
+    exatos = [t for t in candidatos if re.fullmatch(padrao, t, flags=re.IGNORECASE)]
+    if len(exatos) == 1:
+        return exatos[0]
+    if len(candidatos) == 1:
+        return candidatos[0]
+    return texto
+
+
+def _decodificar(conteudo: bytes) -> str:
+    """Decide entre UTF-8 e latin-1.
+
+    Um arquivo UTF-8 com poucos bytes estragados (caso da Pargus) continua sendo lido
+    como UTF-8; ler tudo como latin-1 transformaria cada "�" em "ï¿½".
+    """
+    try:
+        return conteudo.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    texto = conteudo.decode("utf-8-sig", errors="replace")
+    ja_perdidos = conteudo.count(b"\xef\xbf\xbd")
+    invalidos = texto.count(_CARACTERE_PERDIDO) - ja_perdidos
+    validos = sum(1 for ch in texto if ord(ch) > 127 and ch != _CARACTERE_PERDIDO) + ja_perdidos
+    if validos and invalidos <= 0.05 * validos + 1:
+        return texto
+    return conteudo.decode("latin-1")
+
+
 def ler_arquivo(nome: str, conteudo: bytes) -> pd.DataFrame:
     """Lê CSV (separador e codificação detectados) ou Excel a partir dos bytes."""
     if nome.lower().endswith(".csv"):
-        for encoding in ("utf-8-sig", "latin-1"):
-            try:
-                return pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python", encoding=encoding)
-            except UnicodeDecodeError:
-                continue
+        return pd.read_csv(
+            io.StringIO(_decodificar(conteudo)), sep=None, engine="python",
+            na_values=["\\N"],  # nulo exportado pelo MySQL
+        )
     return pd.read_excel(io.BytesIO(conteudo))
 
 
@@ -92,7 +145,7 @@ def padronizar(df: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
     Devolve (None, None) quando o formato não é reconhecido.
     """
     df = df.copy()
-    df.columns = [str(c).strip() for c in df.columns]
+    df.columns = [reparar_texto(str(c)).strip() for c in df.columns]
     lower = {c: c.lower() for c in df.columns}
 
     forn = _identificar_fornecedor(set(lower.values()))
@@ -123,7 +176,7 @@ def padronizar(df: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
 
     df = df[COLUNAS_OFICIAIS]
     for col in COLUNAS_TEXTO:
-        texto = df[col].astype("string").str.strip()
+        texto = df[col].map(reparar_texto).astype("string").str.strip()
         df[col] = texto.mask(texto.isna() | (texto == "") | (texto.str.lower() == "nan"), NAO_INFORMADO).astype(object)
     return df, forn["nome"]
 
