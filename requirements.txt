@@ -1,5 +1,7 @@
-streamlit
-pandas
+streamlit>=1.52
+pandas>=2.1
+numpy
 pydeck
-openpyxl
 matplotlib
+openpyxl
+xlrd  # só para arquivos .xls antigos

@@ -1,315 +1,302 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import pydeck as pdk
+"""Dashboard de Zonas de Sombra e Latência de telemetria.
+
+Executar com:  streamlit run app.py
+"""
+
 import io
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
+import json
+import uuid
+from urllib.parse import quote
 
-st.set_page_config(page_title="Zonas de Sombra - Telemetria", layout="wide")
+import numpy as np
+import pandas as pd
+import pydeck as pdk
+import streamlit as st
 
-st.title("🚚 Dashboard de Zonas de Sombra e Latência")
-st.markdown("Faça o upload de MÚLTIPLAS bases (Pargus, FT-Cloud, Hat-Cloud) simultaneamente.")
+from carregamento import converter_datas, ler_arquivo, padronizar
+from processamento import (
+    CAT_INCONSISTENTE, COR_INCONSISTENTE, calcular_atrasos, categorizar,
+    corrigir_coordenadas, distribuicao, hex_para_rgba, montar_faixas,
+    montar_ranking, remover_duplicados,
+)
+from relatorio import gerar_pdf
 
-# --- FUNÇÕES AUXILIARES ---
-def hex_to_rgb(hex_color):
-    hex_color = hex_color.lstrip('#')
-    return list(int(hex_color[i:i+2], 16) for i in (0, 2, 4)) + [200]
+st.set_page_config(page_title="Zonas de Sombra - Telemetria", page_icon="🚚", layout="wide")
 
-def corrigir_coordenada(val, limite):
-    if pd.isna(val) or val == 0:
-        return np.nan
-    try:
-        val = float(val)
-    except:
-        return np.nan
-    while abs(val) > limite:
-        val /= 10.0
-    return val
+# --------------------------------------------------------------------------- #
+# Mapas base (Esri: gratuito com atribuição; uso comercial pede conta ArcGIS)
+# --------------------------------------------------------------------------- #
+_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/{}/MapServer/tile/{{z}}/{{y}}/{{x}}"
+MAPAS_BASE = {
+    "Híbrido (satélite + vias e nomes)": [
+        _ESRI.format("World_Imagery"),
+        _ESRI.format("Reference/World_Transportation"),
+        _ESRI.format("Reference/World_Boundaries_and_Places"),
+    ],
+    "Satélite": [_ESRI.format("World_Imagery")],
+    "Ruas": [_ESRI.format("World_Street_Map")],
+}
+ATRIBUICAO_MAPA = "Mapa base © Esri, Maxar, Earthstar Geographics, HERE, Garmin e colaboradores."
+MAX_PONTOS_MAPA = 50_000
+FORMATO_DATA = "%d/%m/%Y %H:%M:%S"
+REGRAS_PADRAO = [{"max": 5, "cor": "#00b050"}, {"max": 30, "cor": "#ffc000"}]
 
-def gerar_pdf_zonas_sombra(df_coord, rank_veic, rank_ev):
+
+@st.cache_data(show_spinner=False, max_entries=50)
+def carregar_arquivo(nome: str, conteudo: bytes):
+    """Lê e padroniza um arquivo. Fica em cache: só relê se o arquivo mudar."""
+    bruto = ler_arquivo(nome, conteudo)
+    df, fornecedor = padronizar(bruto)
+    return df, fornecedor, len(bruto)
+
+
+def nova_regra(maximo: int, cor: str) -> dict:
+    return {"id": uuid.uuid4().hex, "max": maximo, "cor": cor}
+
+
+def calcular_visao(pontos: pd.DataFrame) -> pdk.ViewState:
+    """Centraliza e ajusta o zoom para caber 96% dos pontos."""
+    if pontos.empty:
+        return pdk.ViewState(latitude=-15.0, longitude=-50.0, zoom=3.5)
+    lon_min, lon_max = pontos["Longitude"].quantile([0.02, 0.98])
+    lat_min, lat_max = pontos["Latitude"].quantile([0.02, 0.98])
+    extensao = max(lon_max - lon_min, (lat_max - lat_min) * 1.4, 0.01)
+    zoom = float(np.clip(np.log2(360 / extensao) - 0.6, 3, 15))
+    return pdk.ViewState(latitude=(lat_min + lat_max) / 2, longitude=(lon_min + lon_max) / 2, zoom=zoom)
+
+
+def estilo_mapa(urls: list[str]) -> str:
+    """Estilo de mapa base feito só de camadas raster (empilhadas na ordem da lista).
+
+    O mapa base desenha os tiles de imagem; a TileLayer do pydeck sozinha não desenha
+    imagens (ela baixa os tiles, mas não há como dizer a ela para criar um bitmap).
+    O Streamlit só aceita o estilo como URL, então o JSON vai embutido numa URL data:.
+    """
+    fontes = {f"base{i}": {"type": "raster", "tiles": [url], "tileSize": 256, "maxzoom": 19}
+              for i, url in enumerate(urls)}
+    estilo = {
+        "version": 8,
+        "sources": fontes,
+        "layers": [{"id": nome, "type": "raster", "source": nome} for nome in fontes],
+    }
+    return "data:application/json;charset=utf-8," + quote(json.dumps(estilo))
+
+
+def legenda_html(cores: dict[str, str]) -> str:
+    itens = "".join(
+        f"<span style='display:inline-flex;align-items:center;margin-right:18px;'>"
+        f"<span style='width:12px;height:12px;border-radius:50%;background:{cor};"
+        f"border:1px solid #333;margin-right:6px;'></span>{nome}</span>"
+        for nome, cor in cores.items()
+    )
+    return f"<div style='font-size:0.85rem;margin:4px 0 12px;'>{itens}</div>"
+
+
+def para_excel(df: pd.DataFrame) -> bytes:
     buffer = io.BytesIO()
-    
-    with PdfPages(buffer) as pdf:
-        # --- PÁGINA 1: MAPA DE CALOR E PONTOS CRÍTICOS ---
-        fig, ax = plt.subplots(figsize=(11, 8.5)) # Formato Paisagem
-        
-        if not df_coord.empty:
-            # Plota a densidade (Mapa de Calor ao fundo) + Pontos proporcionais ao Delay
-            hb = ax.hexbin(
-                df_coord['Longitude'], df_coord['Latitude'], 
-                C=df_coord['Delay_Minutos'], reduce_C_function=np.mean,
-                gridsize=30, cmap='YlOrRd', mincnt=1, alpha=0.85
-            )
-            cb = fig.colorbar(hb, ax=ax)
-            cb.set_label('Média de Delay (Minutos)')
-            
-            ax.set_title("Mapa de Calor de Latência (Zonas de Sombra)", fontsize=14, fontweight='bold')
-            ax.set_xlabel("Longitude")
-            ax.set_ylabel("Latitude")
-            ax.grid(True, linestyle='--', alpha=0.4)
-        else:
-            ax.text(0.5, 0.5, "Sem coordenadas válidas para gerar o mapa.", ha='center', va='center', fontsize=12)
-            
-        plt.tight_layout()
-        pdf.savefig(fig)
-        plt.close(fig)
-        
-        # --- PÁGINA 2: TABELAS DE RANKING (TOP 15) ---
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 8.5))
-        ax1.axis('off')
-        ax2.axis('off')
-        
-        ax1.set_title("Top 15 Veículos Mais Críticos", fontsize=12, fontweight='bold', loc='left')
-        if not rank_veic.empty:
-            # Pega as top 15 linhas e as colunas originais do dataframe de rank
-            top_veic = rank_veic.head(15).copy()
-            # Formata as colunas para o PDF ficar limpo
-            top_veic['Pct_Critico'] = top_veic['Pct_Critico'].astype(str) + "%"
-            
-            t1 = ax1.table(
-                cellText=top_veic.values,
-                colLabels=top_veic.columns,
-                loc='center', cellLoc='center'
-            )
-            t1.auto_set_font_size(False)
-            t1.set_fontsize(8)
-            t1.scale(1, 1.3)
-            
-        ax2.set_title("Top 15 Eventos Mais Críticos", fontsize=12, fontweight='bold', loc='left')
-        if not rank_ev.empty:
-            top_ev = rank_ev.head(15).copy()
-            top_ev['Pct_Critico'] = top_ev['Pct_Critico'].astype(str) + "%"
-            
-            t2 = ax2.table(
-                cellText=top_ev.values,
-                colLabels=top_ev.columns,
-                loc='center', cellLoc='center'
-            )
-            t2.auto_set_font_size(False)
-            t2.set_fontsize(8)
-            t2.scale(1, 1.3)
-            
-        plt.tight_layout()
-        pdf.savefig(fig)
-        plt.close(fig)
-        
-    buffer.seek(0)
-    return buffer
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Eventos")
+    return buffer.getvalue()
 
-# --- BARRA LATERAL (Filtros, Upload e Regras) ---
+
+# =========================================================================== #
+# Barra lateral
+# =========================================================================== #
 with st.sidebar:
     st.header("Configurações")
-    uploaded_files = st.file_uploader("Arraste suas planilhas aqui (pode ser mais de uma)", type=["xlsx", "xls", "csv"], accept_multiple_files=True)
-    
+    arquivos = st.file_uploader(
+        "Arraste suas planilhas aqui (pode ser mais de uma)",
+        type=["xlsx", "xls", "csv"], accept_multiple_files=True,
+    )
+
     st.divider()
-    st.subheader("🎨 Regras de Cor e Latência")
-    
-    if 'regras' not in st.session_state:
-        st.session_state.regras = [{'max': 5, 'cor': '#00b050'}, {'max': 30, 'cor': '#ffc000'}]
-    
-    novas_regras = []
-    for i, regra in enumerate(st.session_state.regras):
-        cols = st.columns([2, 1, 1])
-        with cols[0]:
-            novo_max = st.number_input(f"Até (min):", value=regra['max'], key=f"max_{i}")
-        with cols[1]:
-            nova_cor = st.color_picker(f"Cor", value=regra['cor'], key=f"cor_{i}", label_visibility="collapsed")
-        with cols[2]:
-            st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-            deletar = st.button("❌", key=f"del_{i}", help="Remover esta regra")
-            
-        if not deletar:
-            novas_regras.append({'max': novo_max, 'cor': nova_cor})
+    st.subheader("🎨 Faixas de latência")
 
-    st.session_state.regras = novas_regras
+    if "regras" not in st.session_state:
+        st.session_state.regras = [nova_regra(r["max"], r["cor"]) for r in REGRAS_PADRAO]
 
-    if st.button("➕ Adicionar Parâmetro"):
-        ultimo_valor = st.session_state.regras[-1]['max'] + 10 if st.session_state.regras else 5
-        st.session_state.regras.append({'max': ultimo_valor, 'cor': '#0000ff'})
+    # Cada faixa tem um ID fixo: excluir uma não troca os valores das outras.
+    for regra in st.session_state.regras:
+        rid = regra["id"]
+        c1, c2, c3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+        regra["max"] = int(c1.number_input("Até (min):", min_value=0, step=1, value=int(regra["max"]), key=f"max_{rid}"))
+        regra["cor"] = c2.color_picker("Cor", value=regra["cor"], key=f"cor_{rid}")
+        if c3.button("❌", key=f"del_{rid}", help="Remover esta faixa"):
+            st.session_state.regras = [r for r in st.session_state.regras if r["id"] != rid]
+            st.rerun()
+
+    if st.button("➕ Adicionar faixa"):
+        maiores = [r["max"] for r in st.session_state.regras]
+        st.session_state.regras.append(nova_regra(max(maiores) + 10 if maiores else 5, "#0070c0"))
         st.rerun()
 
-    cor_critico = st.color_picker("Cor Acima do Máximo (Crítico)", value="#ff0000")
-    regras_ordenadas = sorted(st.session_state.regras, key=lambda x: x['max'])
+    cor_critico = st.color_picker("Cor acima do máximo (crítico)", value="#ff0000")
 
-    def get_categoria(delay):
-        prev_max = 0
-        for regra in regras_ordenadas:
-            max_val = int(regra['max'])
-            if delay <= max_val:
-                if prev_max == 0: return f"Até {max_val} min"
-                else: return f"De {prev_max + 1} a {max_val} min"
-            prev_max = max_val
-        return f"Crítico (Acima de {prev_max} min)"
-
-    todas_categorias = []
-    p_max = 0
-    for r in regras_ordenadas:
-        m_val = int(r['max'])
-        if p_max == 0: todas_categorias.append(f"Até {m_val} min")
-        else: todas_categorias.append(f"De {p_max + 1} a {m_val} min")
-        p_max = m_val
-    todas_categorias.append(f"Crítico (Acima de {p_max} min)")
+    limites, faixas, cores_faixas = montar_faixas(st.session_state.regras, cor_critico)
+    cores_todas = {**cores_faixas, CAT_INCONSISTENTE: COR_INCONSISTENTE}
+    cat_critica = faixas[-1]
 
     st.divider()
-    st.subheader("Filtro do Mapa")
-    categorias_visiveis = st.multiselect("Selecione as faixas para ver no mapa e tabela:", options=todas_categorias, default=todas_categorias)
-
-if uploaded_files:
-    df_list = []
-    
-    with st.spinner("Lendo e traduzindo dados dos fornecedores..."):
-        for file in uploaded_files:
-            if file.name.endswith('csv'):
-                temp_df = pd.read_csv(file)
-            else:
-                temp_df = pd.read_excel(file)
-            
-            temp_df.columns = temp_df.columns.str.strip()
-            colunas = temp_df.columns.tolist()
-            
-            if 'Hora de completação de evidências' in colunas:
-                temp_df = temp_df.rename(columns={
-                    'Frota': 'Operação',
-                    'número de registro do veículo': 'Frota',
-                    'Tipo de alarme': 'Evento',
-                    'Tempo de alarme': 'Hora_alarme',
-                    'Hora de completação de evidências': 'Hora_chegada_alarme'
-                })
-                temp_df['Fornecedor'] = 'FT-CLOUD'
-                
-            elif 'Received Time' in colunas:
-                temp_df = temp_df.rename(columns={
-                    'Organization': 'Operação',
-                    'Plate No.': 'Frota',
-                    'Alarm Item': 'Evento',
-                    'Alarm Time': 'Hora_alarme',
-                    'Received Time': 'Hora_chegada_alarme'
-                })
-                temp_df['Fornecedor'] = 'HAT-CLOUD'
-                
-            elif 'Hora_chegada_alarme' in colunas or 'hora_chegada_alarme' in [c.lower() for c in colunas]:
-                mapa_pargus = {
-                    'operacao': 'Operação',
-                    'operação': 'Operação',
-                    'frota': 'Frota',
-                    'evento': 'Evento',
-                    'hora_alarme': 'Hora_alarme',
-                    'hora_chegada_alarme': 'Hora_chegada_alarme',
-                    'latitude': 'Latitude',
-                    'longitude': 'Longitude'
-                }
-                temp_df = temp_df.rename(columns=lambda c: mapa_pargus.get(c.lower(), c))
-                temp_df['Fornecedor'] = 'PARGUS'
-            
-            colunas_oficiais = ['Fornecedor', 'Operação', 'Frota', 'Evento', 'Hora_alarme', 'Hora_chegada_alarme', 'Latitude', 'Longitude']
-            for col in colunas_oficiais:
-                if col not in temp_df.columns:
-                    temp_df[col] = np.nan if col in ['Latitude', 'Longitude', 'Hora_alarme', 'Hora_chegada_alarme'] else 'Não informado'
-                    
-            df_list.append(temp_df[colunas_oficiais])
-            
-        df = pd.concat(df_list, ignore_index=True)
-        
-        df['Hora_alarme'] = pd.to_datetime(df['Hora_alarme'], errors='coerce', dayfirst=True)
-        df['Hora_chegada_alarme'] = pd.to_datetime(df['Hora_chegada_alarme'], errors='coerce', dayfirst=True)
-        df = df.dropna(subset=['Hora_alarme', 'Hora_chegada_alarme'])
-        
-        df['Latitude'] = df['Latitude'].apply(lambda x: corrigir_coordenada(x, 90))
-        df['Longitude'] = df['Longitude'].apply(lambda x: corrigir_coordenada(x, 180))
-        
-        df['Delay_Minutos'] = (df['Hora_chegada_alarme'] - df['Hora_alarme']).dt.total_seconds() / 60
-        df['Delay_Minutos'] = df['Delay_Minutos'].astype(int)
-        df['Delay_Horas'] = (df['Delay_Minutos'] / 60).round(1)
-        df['Delay_Dias'] = (df['Delay_Horas'] / 24).round(1)
-        
-        df['Categoria_Delay'] = df['Delay_Minutos'].apply(get_categoria)
-
-    # --- FILTROS ---
-    st.divider()
-    
-    min_date = df['Hora_alarme'].dt.date.min()
-    max_date = df['Hora_alarme'].dt.date.max()
-    
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        datas_selecionadas = st.date_input("Filtrar Período:", value=(min_date, max_date), min_value=min_date, max_value=max_date)
-    with col2:
-        forns = st.multiselect("Filtrar Fornecedor:", options=df['Fornecedor'].dropna().unique(), default=df['Fornecedor'].dropna().unique())
-    with col3:
-        ops = st.multiselect("Filtrar Operação:", options=df['Operação'].dropna().unique(), default=df['Operação'].dropna().unique())
-    with col4:
-        frotas = st.multiselect("Filtrar Frota:", options=df['Frota'].dropna().unique())
-        
-    df_filtrado = df.copy()
-    
-    if isinstance(datas_selecionadas, tuple):
-        if len(datas_selecionadas) == 2:
-            df_filtrado = df_filtrado[(df_filtrado['Hora_alarme'].dt.date >= datas_selecionadas[0]) & (df_filtrado['Hora_alarme'].dt.date <= datas_selecionadas[1])]
-        elif len(datas_selecionadas) == 1:
-            df_filtrado = df_filtrado[df_filtrado['Hora_alarme'].dt.date == datas_selecionadas[0]]
-        
-    if forns: df_filtrado = df_filtrado[df_filtrado['Fornecedor'].isin(forns)]
-    if ops: df_filtrado = df_filtrado[df_filtrado['Operação'].isin(ops)]
-    if frotas: df_filtrado = df_filtrado[df_filtrado['Frota'].isin(frotas)]
-
-    st.divider()
-
-    # --- CÁLCULO DAS PORCENTAGENS ---
-    st.subheader("Distribuição de Latência (Geral da Seleção)")
-    total_eventos = len(df_filtrado)
-    kpi_cols = st.columns(len(todas_categorias))
-    
-    for i, cat in enumerate(todas_categorias):
-        qtd = len(df_filtrado[df_filtrado['Categoria_Delay'] == cat])
-        pct = (qtd / total_eventos * 100) if total_eventos > 0 else 0
-        with kpi_cols[i]:
-            st.metric(
-                label=cat, 
-                value=f"{pct:.1f}%", 
-                delta=f"{qtd} eventos", 
-                delta_color="off"
-            )
-
-    st.divider()
-
-    # --- FILTRO MAPA ---
-    df_mapa = df_filtrado[df_filtrado['Categoria_Delay'].isin(categorias_visiveis)].copy()
-    
-    def aplicar_cor_dinamica(delay):
-        for regra in regras_ordenadas:
-            if delay <= regra['max']: return hex_to_rgb(regra['cor'])
-        return hex_to_rgb(cor_critico)
-            
-    df_mapa['color'] = df_mapa['Delay_Minutos'].apply(aplicar_cor_dinamica)
-    
-    df_com_coord = df_mapa.dropna(subset=['Latitude', 'Longitude']).copy()
-    
-    df_com_coord['Data_Gerado'] = df_com_coord['Hora_alarme'].dt.strftime('%d/%m/%Y %H:%M:%S')
-    df_com_coord['Data_Chegada'] = df_com_coord['Hora_chegada_alarme'].dt.strftime('%d/%m/%Y %H:%M:%S')
-
-    st.success(f"Mostrando no mapa: {len(df_com_coord)} eventos com coordenadas válidas. (Total na tabela: {len(df_mapa)})")
-
-# --- MAPA INTERATIVO (Google Híbrido: Satélite + Rodovias) ---
-    st.subheader("Mapa de Áreas Críticas")
-    
-    camada_satelite = pdk.Layer(
-        "TileLayer",
-        data="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-        min_zoom=0,
-        max_zoom=19,
-        tile_size=256,
+    st.subheader("🗺️ Mapa")
+    mapa_base = st.selectbox("Mapa base:", list(MAPAS_BASE))
+    categorias_visiveis = st.multiselect(
+        "Faixas exibidas no mapa e na tabela:", options=list(cores_todas), default=faixas,
     )
-    
-    camada_bolhas = pdk.Layer(
+
+st.title("🚚 Dashboard de Zonas de Sombra e Latência")
+st.caption("Faça o upload de uma ou mais bases (Pargus, FT-Cloud, Hat-Cloud) ao mesmo tempo.")
+
+if not arquivos:
+    st.info("Aguardando upload da(s) planilha(s)...")
+    st.stop()
+
+# =========================================================================== #
+# Carregamento e preparação
+# =========================================================================== #
+avisos: list[str] = []
+partes: list[pd.DataFrame] = []
+with st.spinner("Lendo e padronizando as bases dos fornecedores..."):
+    for arquivo in arquivos:
+        try:
+            df_arq, fornecedor, linhas = carregar_arquivo(arquivo.name, arquivo.getvalue())
+        except Exception as erro:  # arquivo corrompido, formato inesperado etc.
+            avisos.append(f"❌ **{arquivo.name}**: não foi possível ler o arquivo ({erro}).")
+            continue
+        if df_arq is None:
+            avisos.append(f"⚠️ **{arquivo.name}**: formato não reconhecido (nenhum fornecedor conhecido). Arquivo ignorado.")
+            continue
+        avisos.append(f"✅ **{arquivo.name}**: {fornecedor}, {linhas} linhas.")
+        partes.append(df_arq)
+
+if not partes:
+    st.error("Nenhum arquivo pôde ser usado.")
+    for aviso in avisos:
+        st.markdown(aviso)
+    st.stop()
+
+df = converter_datas(pd.concat(partes, ignore_index=True))
+total_lido = len(df)
+df = df.dropna(subset=["Hora_alarme", "Hora_chegada_alarme"])
+sem_data = total_lido - len(df)
+df, duplicados = remover_duplicados(df)
+df = corrigir_coordenadas(df)
+
+fornecedores = sorted(df["Fornecedor"].unique())
+with st.sidebar.expander("⚙️ Ajuste de fuso horário"):
+    st.caption(
+        "Use se um fornecedor grava a hora de chegada em outro fuso que a hora do alarme "
+        "(ex.: chegada em UTC e alarme no horário de Brasília → **-3**)."
+    )
+    ajuste_fuso = {
+        f: st.number_input(f"{f} (horas)", min_value=-12.0, max_value=12.0, value=0.0, step=0.5, key=f"fuso_{f}")
+        for f in fornecedores
+    }
+
+df = calcular_atrasos(df, ajuste_fuso)
+df = categorizar(df, limites, faixas)
+
+if df.empty:
+    st.error("Nenhuma linha tem hora do alarme e hora de chegada válidas.")
+    st.stop()
+
+with st.expander("🔎 Qualidade dos dados", expanded=bool(sem_data or any(a.startswith(("⚠️", "❌")) for a in avisos))):
+    for aviso in avisos:
+        st.markdown(aviso)
+    st.markdown(
+        f"- Linhas descartadas por data/hora inválida: **{sem_data}**\n"
+        f"- Eventos duplicados removidos (mesmo evento em mais de uma planilha): **{duplicados}**\n"
+        f"- Eventos sem coordenada válida (ficam fora do mapa): **{int(df['Latitude'].isna().sum())}**\n"
+        f"- Eventos com chegada antes da geração (fuso/relógio): **{int(df['Inconsistente'].sum())}**"
+    )
+
+# =========================================================================== #
+# Filtros
+# =========================================================================== #
+st.divider()
+data_min = df["Hora_alarme"].dt.date.min()
+data_max = df["Hora_alarme"].dt.date.max()
+
+c1, c2, c3, c4 = st.columns(4)
+periodo = c1.date_input("Período:", value=(data_min, data_max), min_value=data_min, max_value=data_max, format="DD/MM/YYYY")
+sel_forn = c2.multiselect("Fornecedor:", fornecedores, placeholder="Todos")
+sel_ops = c3.multiselect("Operação:", sorted(df["Operação"].unique()), placeholder="Todas")
+sel_frotas = c4.multiselect("Frota:", sorted(df["Frota"].unique()), placeholder="Todas")
+
+datas = df["Hora_alarme"].dt.date
+if isinstance(periodo, tuple) and len(periodo) == 2:
+    inicio, fim = periodo
+elif isinstance(periodo, tuple) and len(periodo) == 1:
+    inicio = fim = periodo[0]
+else:
+    inicio = fim = periodo
+
+filtro = (datas >= inicio) & (datas <= fim)
+if sel_forn:
+    filtro &= df["Fornecedor"].isin(sel_forn)
+if sel_ops:
+    filtro &= df["Operação"].isin(sel_ops)
+if sel_frotas:
+    filtro &= df["Frota"].isin(sel_frotas)
+df_filtrado = df[filtro]
+
+descricao_filtros = [
+    f"Período: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}",
+    f"Fornecedores: {', '.join(sel_forn) if sel_forn else 'todos'}",
+    f"Operações: {', '.join(map(str, sel_ops)) if sel_ops else 'todas'}",
+    f"Frotas: {', '.join(map(str, sel_frotas)) if sel_frotas else 'todas'}",
+    f"Total de eventos: {len(df_filtrado)}",
+]
+
+if df_filtrado.empty:
+    st.warning("Nenhum evento com os filtros selecionados.")
+    st.stop()
+
+# =========================================================================== #
+# Indicadores
+# =========================================================================== #
+st.subheader("Distribuição de latência")
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Eventos", f"{len(df_filtrado):,}".replace(",", "."), border=True)
+k2.metric("Veículos", df_filtrado["Frota"].nunique(), border=True)
+k3.metric("Atraso mediano", f"{df_filtrado['Delay_Minutos'].median():.0f} min", border=True)
+k4.metric("Com coordenada válida", f"{df_filtrado['Latitude'].notna().mean() * 100:.1f}%", border=True)
+
+categorias_kpi = faixas + ([CAT_INCONSISTENTE] if df_filtrado["Inconsistente"].any() else [])
+dist = distribuicao(df_filtrado, categorias_kpi)
+for coluna, linha in zip(st.columns(len(dist)), dist.itertuples()):
+    coluna.metric(linha.Faixa, f"{linha.Pct:.1f}%", f"{linha.Eventos} eventos", delta_color="off", border=True)
+
+# =========================================================================== #
+# Mapa
+# =========================================================================== #
+st.divider()
+st.subheader("Mapa de áreas críticas")
+
+df_mapa = df_filtrado[df_filtrado["Categoria_Delay"].isin(categorias_visiveis)]
+df_coord = df_mapa.dropna(subset=["Latitude", "Longitude"])
+
+pontos = df_coord[["Longitude", "Latitude", "Fornecedor", "Frota", "Operação", "Evento",
+                   "Categoria_Delay", "Delay_Minutos", "Hora_alarme", "Hora_chegada_alarme"]].copy()
+if len(pontos) > MAX_PONTOS_MAPA:
+    st.caption(f"Muitos pontos: o mapa mostra os {MAX_PONTOS_MAPA:,} eventos de maior atraso.".replace(",", "."))
+    pontos = pontos.nlargest(MAX_PONTOS_MAPA, "Delay_Minutos")
+# Os mais atrasados são desenhados por último, ficando por cima.
+pontos = pontos.sort_values("Delay_Minutos")
+pontos["Categoria_Delay"] = pontos["Categoria_Delay"].astype(str)
+pontos["color"] = pontos["Categoria_Delay"].map(lambda c: hex_para_rgba(cores_todas[c]))
+pontos["Gerado"] = pontos.pop("Hora_alarme").dt.strftime(FORMATO_DATA)
+pontos["Chegada"] = pontos.pop("Hora_chegada_alarme").dt.strftime(FORMATO_DATA)
+
+camadas = [
+    pdk.Layer(
         "ScatterplotLayer",
-        df_com_coord,
+        pontos,
         pickable=True,
-        opacity=0.8,
+        opacity=0.85,
         stroked=True,
         filled=True,
         radius_scale=20,
-        radius_min_pixels=5,
+        radius_min_pixels=4,
         radius_max_pixels=15,
         line_width_min_pixels=1,
         get_position="[Longitude, Latitude]",
@@ -317,148 +304,96 @@ if uploaded_files:
         get_fill_color="color",
         get_line_color=[0, 0, 0],
     )
+]
+tooltip = {
+    "html": (
+        "<b>{Frota}</b> · {Fornecedor}<br/>Operação: {Operação}<br/>Evento: {Evento}<br/>"
+        "Faixa: {Categoria_Delay}<br/>Atraso: <b>{Delay_Minutos} min</b><br/>"
+        "Gerado em: {Gerado}<br/>Chegou em: {Chegada}"
+    ),
+    "style": {"fontSize": "12px"},
+}
+st.pydeck_chart(
+    pdk.Deck(
+        layers=camadas,
+        initial_view_state=calcular_visao(pontos),
+        tooltip=tooltip,
+        map_style=estilo_mapa(MAPAS_BASE[mapa_base]),
+    ),
+    height=600,
+)
+st.markdown(legenda_html({c: cores_todas[c] for c in categorias_visiveis}), unsafe_allow_html=True)
+st.caption(f"{len(df_coord)} eventos no mapa (de {len(df_mapa)} nas faixas selecionadas). {ATRIBUICAO_MAPA}")
 
-    view_state = pdk.ViewState(
-        latitude=df_com_coord['Latitude'].mean() if not df_com_coord.empty else -15.0,
-        longitude=df_com_coord['Longitude'].mean() if not df_com_coord.empty else -50.0,
-        zoom=10,
-        pitch=0,
-    )
+# =========================================================================== #
+# Rankings
+# =========================================================================== #
+st.divider()
+st.subheader("📊 Ranking de criticidade")
+st.caption(f"Crítico = faixa **{cat_critica}**. Ordenado por quantidade de críticos, % crítico e atraso médio.")
 
-    tooltip_texto = "Fornecedor: {Fornecedor}\nFrota: {Frota}\nOperação: {Operação}\nFaixa: {Categoria_Delay}\nDelay: {Delay_Minutos} min\nGerado em: {Data_Gerado}\nChegou em: {Data_Chegada}"
+config_rank = {
+    "Pct_Critico": st.column_config.ProgressColumn(
+        "% Crítico", help="Porcentagem de eventos na faixa crítica",
+        format="%.1f%%", min_value=0, max_value=100,
+    ),
+    "Total_Eventos": "Total",
+    "Qtd_Criticos": "Críticos",
+    "Media_Delay_Min": "Média (min)",
+    "Maior_Delay_Min": "Máx (min)",
+}
+rank_veiculos = montar_ranking(df_filtrado, ["Frota", "Operação", "Fornecedor"], cat_critica)
+rank_eventos = montar_ranking(df_filtrado, ["Evento", "Fornecedor"], cat_critica)
 
-    r = pdk.Deck(
-        layers=[camada_satelite, camada_bolhas],
-        initial_view_state=view_state,
-        tooltip={"text": tooltip_texto},
-        map_style=None,
-    )
+r1, r2 = st.columns(2)
+with r1:
+    st.markdown("**🚛 Veículos**")
+    st.dataframe(rank_veiculos, hide_index=True, column_config=config_rank)
+with r2:
+    st.markdown("**⚠️ Tipos de evento**")
+    st.dataframe(rank_eventos, hide_index=True, column_config=config_rank)
 
-    st.pydeck_chart(r)
+# =========================================================================== #
+# Tabela geral e downloads
+# =========================================================================== #
+st.divider()
+st.subheader("📋 Registro geral de eventos (faixas selecionadas)")
 
-    # --- NOVAS TABELAS: RANKING DE VEÍCULOS E EVENTOS ---
-    st.divider()
-    st.subheader("📊 Ranking de Criticidade: Veículos e Eventos")
-    
-    cat_critica = todas_categorias[-1]
-    col_rank_veic, col_rank_ev = st.columns(2)
-    
-    rank_veiculos = pd.DataFrame()
-    rank_eventos = pd.DataFrame()
-    
-    with col_rank_veic:
-        st.markdown("**🚛 Veículos (Do Mais Crítico ao Mais Estável)**")
-        if not df_filtrado.empty:
-            rank_veiculos = df_filtrado.groupby(['Frota', 'Operação', 'Fornecedor'], as_index=False).agg(
-                Total_Eventos=('Delay_Minutos', 'count'),
-                Qtd_Criticos=('Categoria_Delay', lambda x: (x == cat_critica).sum()),
-                Media_Delay_Min=('Delay_Minutos', 'mean'),
-                Maior_Delay_Min=('Delay_Minutos', 'max')
-            )
-            rank_veiculos['Pct_Critico'] = (rank_veiculos['Qtd_Criticos'] / rank_veiculos['Total_Eventos'] * 100).round(1)
-            rank_veiculos['Media_Delay_Min'] = rank_veiculos['Media_Delay_Min'].round(1)
-            
-            rank_veiculos = rank_veiculos.sort_values(
-                by=['Qtd_Criticos', 'Pct_Critico', 'Media_Delay_Min'], 
-                ascending=[False, False, False]
-            )
-            
-            st.dataframe(
-                rank_veiculos,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Pct_Critico": st.column_config.ProgressColumn(
-                        "% Crítico",
-                        help="Porcentagem de eventos na faixa crítica",
-                        format="%.1f%%",
-                        min_value=0,
-                        max_value=100,
-                    ),
-                    "Total_Eventos": "Total",
-                    "Qtd_Criticos": "Críticos",
-                    "Media_Delay_Min": "Média (min)",
-                    "Maior_Delay_Min": "Máx (min)"
-                }
-            )
-        else:
-            st.info("Sem dados para exibir.")
+df_tabela = (
+    df_mapa[["Fornecedor", "Operação", "Frota", "Evento", "Hora_alarme", "Hora_chegada_alarme",
+             "Categoria_Delay", "Delay_Minutos", "Delay_Horas", "Delay_Dias", "Latitude", "Longitude"]]
+    .sort_values("Delay_Minutos", ascending=False)
+    .assign(Categoria_Delay=lambda d: d["Categoria_Delay"].astype(str))
+)
 
-    with col_rank_ev:
-        st.markdown("**⚠️ Tipos de Evento (Do Mais Crítico ao Mais Estável)**")
-        if not df_filtrado.empty:
-            rank_eventos = df_filtrado.groupby(['Evento', 'Fornecedor'], as_index=False).agg(
-                Total_Eventos=('Delay_Minutos', 'count'),
-                Qtd_Criticos=('Categoria_Delay', lambda x: (x == cat_critica).sum()),
-                Media_Delay_Min=('Delay_Minutos', 'mean'),
-                Maior_Delay_Min=('Delay_Minutos', 'max')
-            )
-            rank_eventos['Pct_Critico'] = (rank_eventos['Qtd_Criticos'] / rank_eventos['Total_Eventos'] * 100).round(1)
-            rank_eventos['Media_Delay_Min'] = rank_eventos['Media_Delay_Min'].round(1)
-            
-            rank_eventos = rank_eventos.sort_values(
-                by=['Qtd_Criticos', 'Pct_Critico', 'Media_Delay_Min'], 
-                ascending=[False, False, False]
-            )
-            
-            st.dataframe(
-                rank_eventos,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Pct_Critico": st.column_config.ProgressColumn(
-                        "% Crítico",
-                        help="Porcentagem de eventos na faixa crítica",
-                        format="%.1f%%",
-                        min_value=0,
-                        max_value=100,
-                    ),
-                    "Total_Eventos": "Total",
-                    "Qtd_Criticos": "Críticos",
-                    "Media_Delay_Min": "Média (min)",
-                    "Maior_Delay_Min": "Máx (min)"
-                }
-            )
-        else:
-            st.info("Sem dados para exibir.")
+# Os arquivos só são gerados quando o botão é clicado (data=função).
+d1, d2, d3 = st.columns(3)
+d1.download_button(
+    "📥 Relatório em PDF",
+    data=lambda: gerar_pdf(df_coord, dist, cores_todas, rank_veiculos, rank_eventos, descricao_filtros),
+    file_name="relatorio_zonas_sombra.pdf", mime="application/pdf", type="primary", width="stretch",
+)
+d2.download_button(
+    "📥 Tabela em Excel (.xlsx)",
+    data=lambda: para_excel(df_tabela),
+    file_name="registro_eventos_zonas_sombra.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
+)
+d3.download_button(
+    "📥 Tabela em CSV",
+    data=lambda: df_tabela.to_csv(index=False, sep=";", decimal=",", encoding="utf-8-sig", date_format=FORMATO_DATA),
+    file_name="registro_eventos_zonas_sombra.csv", mime="text/csv", width="stretch",
+)
 
-    # --- BOTÃO DE EXPORTAÇÃO PARA PDF ---
-    st.divider()
-    col_pdf1, col_pdf2 = st.columns([1, 2])
-    with col_pdf1:
-        if not df_filtrado.empty:
-            pdf_buffer = gerar_pdf_zonas_sombra(df_com_coord, rank_veiculos, rank_eventos)
-            st.download_button(
-                label="📥 Baixar Relatório (Mapa de Calor + Rankings PDF)",
-                data=pdf_buffer,
-                file_name="relatorio_zonas_sombra.pdf",
-                mime="application/pdf",
-                type="primary"
-            )
-
-    # --- TABELA DE DADOS GERAIS ---
-    st.divider()
-    st.subheader("📋 Registro Geral de Eventos (Filtrados pelo Mapa)")
-    df_tabela = df_mapa[['Fornecedor', 'Operação', 'Frota', 'Evento', 'Hora_alarme', 'Hora_chegada_alarme', 'Categoria_Delay', 'Delay_Minutos', 'Delay_Horas', 'Delay_Dias', 'Latitude', 'Longitude']].copy()
-    
-    df_tabela['Hora_alarme'] = df_tabela['Hora_alarme'].dt.strftime('%d/%m/%Y %H:%M:%S')
-    df_tabela['Hora_chegada_alarme'] = df_tabela['Hora_chegada_alarme'].dt.strftime('%d/%m/%Y %H:%M:%S')
-    
-    # Ordenar os dados antes de gerar o download e a tabela
-    df_tabela_ordenada = df_tabela.sort_values('Delay_Minutos', ascending=False)
-    
-    # Criar o ficheiro CSV em memória (compatível com Excel)
-    csv_tabela = df_tabela_ordenada.to_csv(index=False, sep=';', encoding='utf-8-sig')
-    
-    # Botão de download explícito
-    st.download_button(
-        label="📥 Baixar Tabela Completa (Excel/CSV)",
-        data=csv_tabela,
-        file_name="registro_eventos_zonas_sombra.csv",
-        mime="text/csv",
-    )
-    
-    # Exibir a tabela no ecrã
-    st.dataframe(df_tabela_ordenada, use_container_width=True)
-else:
-    st.info("Aguardando upload da(s) planilha(s)...")
+st.dataframe(
+    df_tabela,
+    hide_index=True,
+    column_config={
+        "Hora_alarme": st.column_config.DatetimeColumn("Gerado em", format="DD/MM/YYYY HH:mm:ss"),
+        "Hora_chegada_alarme": st.column_config.DatetimeColumn("Chegou em", format="DD/MM/YYYY HH:mm:ss"),
+        "Categoria_Delay": "Faixa",
+        "Delay_Minutos": "Atraso (min)",
+        "Delay_Horas": "Atraso (h)",
+        "Delay_Dias": "Atraso (dias)",
+    },
+)
