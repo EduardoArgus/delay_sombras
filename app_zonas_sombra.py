@@ -17,7 +17,7 @@ from carregamento import converter_datas, ler_arquivo, padronizar
 from processamento import (
     CAT_INCONSISTENTE, COR_INCONSISTENTE, calcular_atrasos, categorizar,
     corrigir_coordenadas, distribuicao, hex_para_rgba, montar_faixas,
-    montar_ranking, remover_duplicados,
+    montar_ranking, marcar_duplicados, CRITERIOS_DUPLICADO,
 )
 from relatorio import gerar_pdf
 
@@ -47,6 +47,8 @@ def carregar_arquivo(nome: str, conteudo: bytes):
     """Lê e padroniza um arquivo. Fica em cache: só relê se o arquivo mudar."""
     bruto = ler_arquivo(nome, conteudo)
     df, fornecedor = padronizar(bruto)
+    if df is not None:
+        df["Arquivo"] = nome
     return df, fornecedor, len(bruto)
 
 
@@ -178,7 +180,6 @@ df = converter_datas(pd.concat(partes, ignore_index=True))
 total_lido = len(df)
 df = df.dropna(subset=["Hora_alarme", "Hora_chegada_alarme"])
 sem_data = total_lido - len(df)
-df, duplicados = remover_duplicados(df)
 df = corrigir_coordenadas(df)
 
 fornecedores = sorted(df["Fornecedor"].unique())
@@ -204,7 +205,6 @@ with st.expander("🔎 Qualidade dos dados", expanded=bool(sem_data or any(a.sta
         st.markdown(aviso)
     st.markdown(
         f"- Linhas descartadas por data/hora inválida: **{sem_data}**\n"
-        f"- Eventos duplicados removidos (mesmo evento em mais de uma planilha): **{duplicados}**\n"
         f"- Eventos sem coordenada válida (ficam fora do mapa): **{int(df['Latitude'].isna().sum())}**\n"
         f"- Eventos com chegada antes da geração (fuso/relógio): **{int(df['Inconsistente'].sum())}**"
     )
@@ -222,6 +222,24 @@ sel_forn = c2.multiselect("Fornecedor:", fornecedores, placeholder="Todos")
 sel_ops = c3.multiselect("Operação:", sorted(df["Operação"].unique()), placeholder="Todas")
 sel_frotas = c4.multiselect("Frota:", sorted(df["Frota"].unique()), placeholder="Todas")
 
+MODOS_DUPLICADO = {
+    "Contar uma vez": "Cada evento repetido entra só uma vez (as cópias extras ficam de fora).",
+    "Incluir cópias": "Mostra todas as linhas, inclusive as cópias extras.",
+    "Só duplicados": "Mostra apenas os eventos que têm cópia (todas as cópias de cada grupo).",
+}
+c5, c6 = st.columns([1, 1])
+modo_dup = c5.radio(
+    "Eventos duplicados:", list(MODOS_DUPLICADO), horizontal=True,
+    help="\n\n".join(f"**{k}**: {v}" for k, v in MODOS_DUPLICADO.items()),
+)
+criterio_dup = c6.selectbox(
+    "Critério de duplicado:", list(CRITERIOS_DUPLICADO),
+    help="O que precisa ser igual para duas linhas contarem como o mesmo evento. "
+         "A Pargus grava a hora só até o minuto: no segundo critério, eventos diferentes "
+         "do mesmo minuto também viram 'duplicados'.",
+)
+df = marcar_duplicados(df, CRITERIOS_DUPLICADO[criterio_dup])
+
 datas = df["Hora_alarme"].dt.date
 if isinstance(periodo, tuple) and len(periodo) == 2:
     inicio, fim = periodo
@@ -237,18 +255,28 @@ if sel_ops:
     filtro &= df["Operação"].isin(sel_ops)
 if sel_frotas:
     filtro &= df["Frota"].isin(sel_frotas)
-df_filtrado = df[filtro]
+df_selecao = df[filtro]  # filtros aplicados, com todas as cópias
+if modo_dup == "Contar uma vez":
+    df_filtrado = df_selecao[~df_selecao["Duplicado"]]
+elif modo_dup == "Só duplicados":
+    df_filtrado = df_selecao[df_selecao["Copias"] > 1]
+else:
+    df_filtrado = df_selecao
 
 descricao_filtros = [
     f"Período: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}",
     f"Fornecedores: {', '.join(sel_forn) if sel_forn else 'todos'}",
     f"Operações: {', '.join(map(str, sel_ops)) if sel_ops else 'todas'}",
     f"Frotas: {', '.join(map(str, sel_frotas)) if sel_frotas else 'todas'}",
+    f"Duplicados: {modo_dup.lower()} (critério: {criterio_dup.lower()})",
     f"Total de eventos: {len(df_filtrado)}",
 ]
 
 if df_filtrado.empty:
-    st.warning("Nenhum evento com os filtros selecionados.")
+    if modo_dup == "Só duplicados":
+        st.success("Nenhum evento duplicado com estes filtros e este critério.")
+    else:
+        st.warning("Nenhum evento com os filtros selecionados.")
     st.stop()
 
 # =========================================================================== #
@@ -354,6 +382,44 @@ with r2:
     st.dataframe(rank_eventos, hide_index=True, column_config=config_rank)
 
 # =========================================================================== #
+# Duplicados
+# =========================================================================== #
+st.divider()
+dups = df_selecao[df_selecao["Copias"] > 1].sort_values(["Grupo_Duplicado", "Copia_N"])
+n_grupos = dups["Grupo_Duplicado"].nunique()
+n_extras = int(dups["Duplicado"].sum())
+with st.expander(f"🔁 Eventos duplicados: {n_grupos} grupos, {n_extras} cópias extras", expanded=False):
+    st.caption(
+        f"Critério: **{criterio_dup}**. Cada grupo reúne as linhas consideradas o mesmo evento; "
+        "a cópia 1 é a que vale no modo *Contar uma vez*. Respeita os filtros de período, "
+        "fornecedor, operação e frota (não as faixas do mapa)."
+    )
+    if dups.empty:
+        st.success("Nenhum evento duplicado na seleção.")
+    else:
+        tabela_dups = dups[[
+            "Grupo_Duplicado", "Copia_N", "Copias", "Arquivo", "Fornecedor", "Operação", "Frota", "Evento",
+            "Hora_alarme", "Hora_chegada_alarme", "Delay_Minutos", "Latitude", "Longitude",
+        ]]
+        st.dataframe(
+            tabela_dups,
+            hide_index=True,
+            column_config={
+                "Grupo_Duplicado": "Grupo",
+                "Copia_N": "Cópia",
+                "Copias": "Cópias no grupo",
+                "Hora_alarme": st.column_config.DatetimeColumn("Gerado em", format="DD/MM/YYYY HH:mm:ss"),
+                "Hora_chegada_alarme": st.column_config.DatetimeColumn("Chegou em", format="DD/MM/YYYY HH:mm:ss"),
+                "Delay_Minutos": "Atraso (min)",
+            },
+        )
+        st.download_button(
+            "📥 Baixar duplicados (CSV)",
+            data=lambda: tabela_dups.to_csv(index=False, sep=";", decimal=",", encoding="utf-8-sig", date_format=FORMATO_DATA),
+            file_name="eventos_duplicados.csv", mime="text/csv",
+        )
+
+# =========================================================================== #
 # Tabela geral e downloads
 # =========================================================================== #
 st.divider()
@@ -361,7 +427,8 @@ st.subheader("📋 Registro geral de eventos (faixas selecionadas)")
 
 df_tabela = (
     df_mapa[["Fornecedor", "Operação", "Frota", "Evento", "Hora_alarme", "Hora_chegada_alarme",
-             "Categoria_Delay", "Delay_Minutos", "Delay_Horas", "Delay_Dias", "Latitude", "Longitude"]]
+             "Categoria_Delay", "Delay_Minutos", "Delay_Horas", "Delay_Dias", "Latitude", "Longitude",
+             "Duplicado", "Grupo_Duplicado", "Arquivo"]]
     .sort_values("Delay_Minutos", ascending=False)
     .assign(Categoria_Delay=lambda d: d["Categoria_Delay"].astype(str))
 )
@@ -395,5 +462,7 @@ st.dataframe(
         "Delay_Minutos": "Atraso (min)",
         "Delay_Horas": "Atraso (h)",
         "Delay_Dias": "Atraso (dias)",
+        "Duplicado": st.column_config.CheckboxColumn("Cópia extra", help="Linha repetida de outro evento"),
+        "Grupo_Duplicado": "Grupo dup.",
     },
 )

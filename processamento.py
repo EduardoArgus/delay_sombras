@@ -99,12 +99,36 @@ def calcular_atrasos(df: pd.DataFrame, ajuste_fuso_h: dict[str, float] | None = 
     return df
 
 
-def remover_duplicados(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    """Remove o mesmo evento vindo em duas planilhas (períodos sobrepostos)."""
-    chave = ["Fornecedor", "Frota", "Evento", "Hora_alarme"]
-    antes = len(df)
-    df = df.drop_duplicates(subset=chave)
-    return df, antes - len(df)
+# Critérios para considerar dois eventos como o mesmo evento repetido.
+# A Pargus grava o horário só até o minuto, e o veículo pode gerar vários eventos do
+# mesmo tipo no mesmo minuto em posições diferentes; por isso o padrão exige também a
+# mesma chegada e a mesma posição.
+CRITERIOS_DUPLICADO = {
+    "Idênticos (mesmo alarme, chegada e posição)": [
+        "Fornecedor", "Frota", "Evento", "Hora_alarme", "Hora_chegada_alarme", "Latitude", "Longitude",
+    ],
+    "Mesmo veículo, evento e horário do alarme": ["Fornecedor", "Frota", "Evento", "Hora_alarme"],
+}
+
+
+def marcar_duplicados(df: pd.DataFrame, chave: list[str]) -> pd.DataFrame:
+    """Marca (sem remover) os eventos repetidos segundo a chave.
+
+    Grupo_Duplicado: número do grupo de cópias (vazio se o evento é único).
+    Copias: quantas linhas há no grupo (1 = evento único).
+    Copia_N: posição da linha no grupo (1 = a que vale, 2+ = cópias extras).
+    Duplicado: True nas cópias extras.
+    """
+    df = df.copy()
+    grupos = df.groupby(chave, dropna=False, sort=False)
+    df["Copias"] = grupos[chave[0]].transform("size").astype(int)
+    df["Copia_N"] = grupos.cumcount() + 1
+    df["Duplicado"] = df["Copia_N"] > 1
+    numero = grupos.ngroup()
+    repetido = df["Copias"] > 1
+    ids = {g: i for i, g in enumerate(pd.unique(numero[repetido]), start=1)}
+    df["Grupo_Duplicado"] = numero.where(repetido).map(ids).astype("Int64")
+    return df
 
 
 # --------------------------------------------------------------------------- #
